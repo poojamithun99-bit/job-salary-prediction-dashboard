@@ -1,9 +1,16 @@
-import json
 import os
-import joblib
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 st.set_page_config(
     page_title="Global AI Job Salary Dashboard",
@@ -15,7 +22,7 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-    /* Clean underline bar matching current theme text color */
+    /* Clean underline bar matching Amber accent */
     .stTabs [data-baseweb="tab-highlight"] {
         background-color: #D97706 !important;
         height: 2px !important;
@@ -248,8 +255,6 @@ def style_chart(fig, height=400):
 
 
 DATA_PATH = "ai_job_dataset.csv"
-MODELS_PATH = os.path.join("models", "salary_models.joblib")
-META_PATH = os.path.join("models", "metadata.json")
 
 
 @st.cache_data
@@ -258,19 +263,119 @@ def load_data():
 
 
 @st.cache_resource
-def load_artifacts():
-    models = joblib.load(MODELS_PATH)
-    with open(META_PATH, "r", encoding="utf-8") as f:
-        metadata = json.load(f)
-    return models, metadata
+def train_and_load_artifacts():
+    df_raw = pd.read_csv(DATA_PATH)
+
+    target = "salary_in_usd"
+    cat_features = [
+        "job_title",
+        "experience_level",
+        "employment_type",
+        "company_location",
+        "company_size",
+        "employee_residence",
+    ]
+    num_features = [
+        "work_year",
+        "remote_ratio",
+    ]
+
+    cat_cols = [c for c in cat_features if c in df_raw.columns]
+    num_cols = [c for c in num_features if c in df_raw.columns]
+    feature_cols = cat_cols + num_cols
+
+    df_clean = df_raw[feature_cols + [target]].dropna(subset=[target]).copy()
+    X = df_clean[feature_cols]
+    y = df_clean[target]
+
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=0.2, random_state=42
+    )
+
+    preprocessor = ColumnTransformer(
+        transformers=[
+            (
+                "num",
+                Pipeline(
+                    [
+                        ("imputer", SimpleImputer(strategy="median")),
+                        ("scaler", StandardScaler()),
+                    ]
+                ),
+                num_cols,
+            ),
+            (
+                "cat",
+                Pipeline(
+                    [
+                        ("imputer", SimpleImputer(strategy="most_frequent")),
+                        ("onehot", OneHotEncoder(handle_unknown="ignore")),
+                    ]
+                ),
+                cat_cols,
+            ),
+        ]
+    )
+
+    model_defs = {
+        "Linear Regression": Pipeline(
+            [("preprocessor", preprocessor), ("regressor", LinearRegression())]
+        ),
+        "Random Forest": Pipeline(
+            [
+                ("preprocessor", preprocessor),
+                (
+                    "regressor",
+                    RandomForestRegressor(
+                        n_estimators=150,
+                        max_depth=20,
+                        random_state=42,
+                        n_jobs=-1,
+                    ),
+                ),
+            ]
+        ),
+    }
+
+    metrics = {}
+    trained_models = {}
+    for name, pipe in model_defs.items():
+        pipe.fit(X_train, y_train)
+        preds = pipe.predict(X_test)
+        metrics[name] = {
+            "r2": round(float(r2_score(y_test, preds)), 4),
+            "mae": round(float(mean_absolute_error(y_test, preds)), 2),
+            "rmse": round(float(np.sqrt(mean_squared_error(y_test, preds))), 2),
+        }
+        trained_models[name] = pipe
+
+    meta = {
+        "categorical_features": cat_cols,
+        "numeric_features": num_cols,
+        "feature_cols": feature_cols,
+        "metrics": metrics,
+        "dropdown_options": {
+            col: sorted(df_clean[col].dropna().astype(str).unique().tolist())
+            for col in cat_cols
+        },
+        "numeric_ranges": {
+            col: {
+                "min": float(df_clean[col].min()),
+                "max": float(df_clean[col].max()),
+                "median": float(df_clean[col].median()),
+            }
+            for col in num_cols
+        },
+    }
+    return trained_models, meta
 
 
-if not (os.path.exists(MODELS_PATH) and os.path.exists(META_PATH)):
-    st.error("Model files not found. Run `python train_model.py` in your VS Code terminal first.")
+if not os.path.exists(DATA_PATH):
+    st.error(f"Dataset file `{DATA_PATH}` not found. Make sure it is in the same folder as `app.py`.")
     st.stop()
 
 df = load_data()
-models, metadata = load_artifacts()
+models, metadata = train_and_load_artifacts()
 
 st.title("Global AI Job Market & Salary Prediction Dashboard")
 st.caption("Explore global AI/Data salaries across positions and countries, then predict compensation with ML.")
